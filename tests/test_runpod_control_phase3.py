@@ -339,7 +339,9 @@ def test_v2_pod_normalization_cpu_templates_and_generic_populate(monkeypatch):
     assert gpu_norm["gpu"] == {"id": "NVIDIA RTX A6000", "count": 2, "minCudaVersion": "13.0"}
     assert gpu_norm["disk"] == 15
     assert gpu_norm["mounts"] == {"network": [{"volumeId": "vol_456", "path": "/workspace"}]}
-    assert gpu_norm["env"]["POD_API_KEY"] == "rpa_test_pod_key"
+    assert gpu_norm["env"]["POD_API_KEY"].startswith("iviai_pod_")
+    assert gpu_norm["env"]["POD_API_KEY"] != "rpa_test_pod_key"
+    assert "RUNPOD_API_KEY" not in gpu_norm["env"]
 
     sv_gpu_norm = runpod_client._normalize_serverless_create_spec({
         "name": "sv-gpu",

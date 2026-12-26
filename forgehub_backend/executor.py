@@ -61,6 +61,12 @@ from forgehub_backend.models import (
     OutputFile,
     PromptTranslation,
 )
+from forgehub_backend.runpod_auth import (
+    extract_runpod_pod_id,
+    get_runpod_api_key,
+    pod_auth_headers,
+    resolve_pod_token,
+)
 from forgehub_backend.runpod_client import RunPodClient
 
 
@@ -629,12 +635,12 @@ class RunPodServerlessBackend:
         if is_default:
             if not self._custom_client and (
                 self.client.base_url != default_url
-                or self.client.api_key != (SETTINGS.runpod_api_key or "").strip()
+                or self.client.api_key != get_runpod_api_key()
             ):
                 self.client = RunPodClient()
             return self.client
         client = self._clients.get(endpoint_id)
-        if client is None or client.api_key != (SETTINGS.runpod_api_key or "").strip():
+        if client is None or client.api_key != get_runpod_api_key():
             client = self._clients[endpoint_id] = RunPodClient(endpoint_id=endpoint_id)
         return client
 
@@ -899,44 +905,51 @@ class RunPodServerlessBackend:
     async def _listen_pod_sse(self, job_id: str, endpoint_id: str) -> None:
         import aiohttp
         base = endpoint_id.strip().rstrip("/")
-        key = (SETTINGS.runpod_api_key or "").strip()
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        token = await resolve_pod_token(base)
         try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=None, sock_read=60),
-                headers=headers,
-                read_bufsize=32 * 1024 * 1024,
-            ) as sess:
-                async with sess.get(f"{base}/events/{job_id}") as resp:
-                    if not resp.ok:
+            for attempt in range(2):
+                headers = pod_auth_headers(token)
+                async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=None, sock_read=60),
+                    headers=headers,
+                    read_bufsize=32 * 1024 * 1024,
+                ) as sess:
+                    async with sess.get(f"{base}/events/{job_id}") as resp:
+                        if resp.status == 401 and attempt == 0 and extract_runpod_pod_id(base):
+                            refreshed = await resolve_pod_token(base, force_refresh=True)
+                            if refreshed != token:
+                                token = refreshed
+                                continue
+                        if not resp.ok:
+                            return
+                        ev_type = ""
+                        while not resp.content.at_eof():
+                            raw_line = await resp.content.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                            if not line:
+                                ev_type = ""
+                                continue
+                            if line.startswith("event:"):
+                                ev_type = line[6:].strip()
+                            elif line.startswith("data:"):
+                                data_str = line[5:].strip()
+                                if ev_type == "progress":
+                                    try:
+                                        await self._ingest_progress(job_id, json.loads(data_str))
+                                    except Exception:
+                                        pass
+                                elif ev_type == "done":
+                                    try:
+                                        done_payload = json.loads(data_str)
+                                        if isinstance(done_payload, dict) and done_payload.get("status"):
+                                            self._sse_terminal_payloads[job_id] = done_payload
+                                    except Exception:
+                                        pass
+                                    self._wake_monitor(job_id)
+                                    return
                         return
-                    ev_type = ""
-                    while not resp.content.at_eof():
-                        raw_line = await resp.content.readline()
-                        if not raw_line:
-                            break
-                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                        if not line:
-                            ev_type = ""
-                            continue
-                        if line.startswith("event:"):
-                            ev_type = line[6:].strip()
-                        elif line.startswith("data:"):
-                            data_str = line[5:].strip()
-                            if ev_type == "progress":
-                                try:
-                                    await self._ingest_progress(job_id, json.loads(data_str))
-                                except Exception:
-                                    pass
-                            elif ev_type == "done":
-                                try:
-                                    done_payload = json.loads(data_str)
-                                    if isinstance(done_payload, dict) and done_payload.get("status"):
-                                        self._sse_terminal_payloads[job_id] = done_payload
-                                except Exception:
-                                    pass
-                                self._wake_monitor(job_id)
-                                return
         except asyncio.CancelledError:
             raise
         except Exception:

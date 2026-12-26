@@ -4,19 +4,20 @@ Self-contained pending items, technical debt, and next steps so any future promp
 
 ## Open Items
 
-### [P1] Zero-Trust Per-Pod Secret (`POD_API_KEY` Isolation) & Unified RunPod Credential Provider
+### [P1] Zero-Trust Per-Pod Secret (`POD_API_KEY` Isolation) & Unified RunPod Credential Provider (Phase 3 & Case C)
 - **Type:** Security / Improvement
-- **Status:** Open (Proposed Foundation)
-- **Reference:** [`docs/Arquitetura de Autenticação e Comunicação com RunPod (API, CLI e Storage).md`](Arquitetura%20de%20Autentica%C3%A7%C3%A3o%20e%20Comunica%C3%A7%C3%A3o%20com%20RunPod%20(API%2C%20CLI%20e%20Storage).md)
-- **Context:**
-  - **Per-Pod `POD_API_KEY` Isolation (High Priority):** Code audit verified that `iviai-server` (`handler.py` in Serverless and `pod_server.py` in Pod mode) never calls the RunPod control-plane API and operates 100% without the account-wide `RUNPOD_API_KEY` (Serverless already sets `include_pod_api_key=False`). However, `_inject_pod_runtime_env()` in `forgehub_backend/runpod_client.py` currently injects the user's account-wide `RUNPOD_API_KEY` as `POD_API_KEY` into GPU Pods (which execute third-party ComfyUI custom nodes). `pod_server.py` only uses `POD_API_KEY` as a shared Bearer token on port 8000 and HMAC key for `/files/`. Additionally, `_build_generic_populate_script()` in `forgehub_backend/runpod_client.py` still passes a master `RUNPOD_API_KEY` fallback even though backend monitoring and Pod-scoped `runpodctl` handle termination. Zero changes are required in `iviai-server`.
-  - **Unified `get_runpod_api_key()` Credential Provider (`rp login` Analysis):** `rp login` does **not** eliminate API keys — it generates a broad-scoped, non-expiring `rpa_...` key stored in plaintext at `~/.runpod/config.toml` (and often still requires browser copy-paste). Requiring or bundling the external `rp` CLI conflicts with the 28.6 MB standalone `--noconsole` PyInstaller architecture (`ADR-040`) and weakens least-privilege security. Centralizing ~25 direct `SETTINGS.runpod_api_key` reads across `forgehub_backend/runpod_client.py`, `main.py`, `executor.py`, and `chat_proxy.py` into a unified `get_runpod_api_key()` provider enables optional auto-detection of `~/.runpod/config.toml` via Python stdlib `tomllib` (zero CLI dependency).
-  - **Local Secret Hardening & Guided Onboarding:** Replace plaintext `settings.json` secret persistence with Windows DPAPI (`CryptProtectData`) encryption, and upgrade onboarding with a direct link to `console.runpod.io/user/credentials`, a visual 2-click creation guide, instant balance validation via `/v2/billing/balance`, and a `$0` credit top-up prompt.
+- **Status:** Open (Phases 1 & 2 Completed; Phase 3 & Case C Remaining)
+- **Reference:** [`docs/Arquitetura de Autenticação e Comunicação com RunPod (API, CLI e Storage).md`](Arquitetura%20de%20Autentica%C3%A7%C3%A3o%20e%20Comunica%C3%A7%C3%A3o%20com%20RunPod%20(API%2C%20CLI%20e%20Storage).md) · `ADR-052`
+- **Completed Scope (Phases 1 & 2):**
+  - [x] **Phase 1 (`iviai-studio`):** Implemented `forgehub_backend/runpod_auth.py` (`get_runpod_api_key`, `is_runpod_platform_url`, `generate_pod_token`, `PodTokenStore` in `default_data_dir/pod_tokens.json`, `ingest_pods_env`, `resolve_pod_token`), switched `_inject_pod_runtime_env()` to per-Pod `iviai_pod_*` tokens, wired all 7 Pod call sites (`runpod_client.py`, `executor.py`, `main.py`) with 1-time 401 refresh retry and zero `RUNPOD_API_KEY` fallback, and updated `chat_proxy.py`/`main.py` host checks.
+  - [x] **Phase 2 (`iviai-server`):** Removed `RUNPOD_API_KEY` fallback from `pod_server.py` (`rpa_` startup warning), added `_comfy_subprocess_env()` in `handler.py` stripping `POD_API_KEY`, `RUNPOD_API_KEY`, and `S3_*` credentials from ComfyUI's child process (preserving `HF_TOKEN`), and updated `redact_secrets()` for `iviai_pod_*` and `S3_ACCESS_SECRET`.
+- **Remaining Deferred Scope (Phase 3 & Case C):**
+  - **Phase 3 — Local Secret Hardening & Guided Onboarding:** Replace plaintext secret persistence (`settings.json` `runpod_api_key` and `pod_tokens.json`) with Windows DPAPI (`CryptProtectData`) encryption with graceful migration; upgrade onboarding with a direct link to `console.runpod.io/user/credentials`, visual 2-click creation guide, instant balance validation via `/v2/billing/balance`, and a `$0` credit top-up prompt; optionally auto-detect existing `~/.runpod/config.toml` via Python stdlib `tomllib` for advanced users (without bundling or requiring `rp login`, per `ADR-052`).
+  - **Case C (Advanced) — Manual Pod/URL Token Entry (`PUT /runpod/pod-token`):** Allow advanced users to manually register a bearer token for Pods configured with `{{ RUNPOD_SECRET_* }}` placeholders or external/self-hosted/Vast.ai endpoints whose `POD_API_KEY` cannot be auto-discovered via `api.runpod.io`.
 - **Acceptance Criteria:**
-  - [ ] Generate a random per-Pod token (`secrets.token_urlsafe(32)`) on Pod creation, inject it as `POD_API_KEY`, persist `pod_id -> pod_token` locally, and route `RunPodClient` to use `pod_token` for `*.proxy.runpod.net` calls and `RUNPOD_API_KEY` only for `api.runpod.io` / `api.runpod.ai` (with fallback for legacy Pods).
-  - [ ] Remove the master `RUNPOD_API_KEY` fallback from `_build_generic_populate_script()` in `forgehub_backend/runpod_client.py`.
-  - [ ] Implement a unified `get_runpod_api_key()` Credential Provider (with optional `~/.runpod/config.toml` auto-detection via stdlib `tomllib`) and replace direct `SETTINGS.runpod_api_key` reads across `forgehub_backend/`.
-  - [ ] Encrypt stored API secrets with Windows DPAPI (`CryptProtectData`) with graceful migration from plaintext `settings.json`, and add guided RunPod credential onboarding (visual 2-click guide, `/v2/billing/balance` check, and `$0` credit top-up prompt).
+  - [ ] Encrypt `runpod_api_key` and `pod_tokens.json` with Windows DPAPI (`CryptProtectData`) with graceful migration from plaintext, and optionally detect `~/.runpod/config.toml` via stdlib `tomllib`.
+  - [ ] Add guided RunPod credential onboarding (visual 2-click guide, live `/v2/billing/balance` check, and `$0` credit top-up prompt).
+  - [ ] Add `PUT /runpod/pod-token` (and minimal UI entry) for `{{ RUNPOD_SECRET_* }}` and external/self-hosted/Vast.ai endpoints (Case C).
 
 ### [P1] Lay-User "Easy Mode" Cloud Experience & Zero-S3 Execution Strategy
 - **Type:** Feature
@@ -36,9 +37,8 @@ Self-contained pending items, technical debt, and next steps so any future promp
   - **Open Decisions Pending User Input:**
     1. Default lay-user execution mode: **Pod-First with Auto-Sleep (Option A)** vs **Serverless from Day 1**?
     2. Infrastructure posture: strictly local-only/decentralized vs accepting a minimal IVIai-hosted **Zero-Knowledge R2 Relay (Option B)**?
-    3. Sequencing: whether to implement **Zero-Trust `POD_API_KEY` isolation + unified Credential Provider** first as a clean security foundation.
 - **Acceptance Criteria:**
-  - [ ] Resolve the 3 open product/architecture decisions above and record confirmed choices in `docs/DECISIONS.md`.
+  - [ ] Resolve the 2 open product/architecture decisions above and record confirmed choices in `docs/DECISIONS.md`.
   - [ ] Implement Easy Mode / One-Click Cloud Setup wizard (creative-goal & workflow-driven provisioning) with automatic datacenter scoring, volume sizing, transparent cost estimates, and preserved Advanced mode in RunPod Control Center.
   - [ ] Implement Pod-First financial guardrails (inactivity auto-stop, sliding server-side `stopAt` fail-safe, System Tray quit prompt when a GPU Pod is running) and/or chosen Serverless S3-bypass strategy.
   - [ ] Surface RunPod Public Endpoints (`public_endpoint: true`) and Comfy Cloud as a *"Zero-Infra / Try in 10 seconds"* option without Network Volume commitments.
@@ -176,6 +176,8 @@ Self-contained pending items, technical debt, and next steps so any future promp
 ---
 
 ## Completed (Recent)
+
+- **Zero-Trust Per-Pod `POD_API_KEY` Isolation & Strict RunPod Credential Boundary (Phases 1 & 2, `ADR-052`):** Implemented `forgehub_backend/runpod_auth.py` (`get_runpod_api_key`, `is_runpod_platform_url` strict `api.runpod.io`/`api.runpod.ai` boundary, `iviai_pod_*` per-Pod token generation, atomic `default_data_dir/pod_tokens.json` persistence, and multi-PC auto-discovery with 401 refresh retry and zero `RUNPOD_API_KEY` fallback across `runpod_client.py`, `executor.py`, `main.py`, and `chat_proxy.py`), paired with `iviai-server` container hardening (`pod_server.py` removing `RUNPOD_API_KEY` fallback; `handler.py` stripping `POD_API_KEY`/`RUNPOD_API_KEY`/`S3_*` from ComfyUI subprocesses and redacting `iviai_pod_*` tokens).
 
 - **RunPod Control Center, Live Telemetry & Generic Live Preview (Phases 1, 2A/2B & 3A/3B/3C):** Completed all three plans ([`RUNPOD_CONTROL_PHASE1_PLAN.md`](RUNPOD_CONTROL_PHASE1_PLAN.md), [`RUNPOD_CONTROL_PHASE2_PLAN.md`](RUNPOD_CONTROL_PHASE2_PLAN.md), [`RUNPOD_CONTROL_PHASE3_PLAN.md`](RUNPOD_CONTROL_PHASE3_PLAN.md)): free Serverless Platform Health, Pod lifecycle (`start`/`stop`/`restart`, `stopAt`, `terminate` with double confirmation) and real GPU `/interrupt`; ComfyUI `/ws` live node/step telemetry + `/system_stats` VRAM pill + autonomy hours estimate; generic multi-frame real-time Live Preview (`ModelPreviewOverrideKJ` + `audio_vae` + `taeltx2_3`, 512 KB hybrid cutoff, inline `JobsHistoryView` player with timestamp persistence, per-generation toggle in `RecipeForm`, Studio config); `POST /free`, redacted `/logs` & `/logs/stream` SSE, proactive preflight, `RunpodControlCenterView` (`Alt+R`) with Pod/Serverless/Volume provisioning and `update-models.sh` (`VOLUME_READ_ONLY` guard); and provider-agnostic Comfy Cloud SSE.
 

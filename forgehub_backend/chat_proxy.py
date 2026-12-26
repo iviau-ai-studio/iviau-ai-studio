@@ -129,8 +129,9 @@ class ChatProxy:
         clean_images = [img for img in (images or []) if img][: SETTINGS.max_chat_images]
 
         if SETTINGS.chat_llm_url:
+            from forgehub_backend.runpod_auth import get_runpod_api_key, is_runpod_platform_url
             key = (
-                SETTINGS.runpod_api_key if "api.runpod.ai" in SETTINGS.chat_llm_url else ""
+                get_runpod_api_key() if is_runpod_platform_url(SETTINGS.chat_llm_url) else ""
             ) or SETTINGS.chat_llm_key
             headers = {"Authorization": f"Bearer {key}"} if key else {}
             base_payload: dict[str, Any] = {

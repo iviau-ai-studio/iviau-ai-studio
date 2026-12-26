@@ -48,6 +48,7 @@ from forgehub_backend.config import (
     switch_data_dir,
 )
 from forgehub_backend.executor import get_backend
+from forgehub_backend.runpod_auth import get_runpod_api_key, is_runpod_platform_url
 from forgehub_backend.files import (
     cleanup_storage_files,
     delete_output_file,
@@ -434,7 +435,7 @@ async def get_settings():
     return {
         "app_version": APP_VERSION,
         "runpod_endpoint_id": SETTINGS.runpod_endpoint_id,
-        "runpod_api_key_set": bool(SETTINGS.runpod_api_key),
+        "runpod_api_key_set": bool(get_runpod_api_key()),
         "comfy_cloud_api_key_set": bool(SETTINGS.comfy_cloud_api_key),
         "comfy_cloud_base_url": SETTINGS.comfy_cloud_base_url,
         "comfy_cloud_send_partner_key": SETTINGS.comfy_cloud_send_partner_key,
@@ -553,7 +554,7 @@ async def get_balances(force: bool = False, provider: str | None = None):
         return _balances_cache
 
     async def _fetch_runpod() -> dict[str, Any]:
-        if not (SETTINGS.runpod_api_key or "").strip():
+        if not get_runpod_api_key():
             return {
                 "configured": False,
                 "available": False,
@@ -642,7 +643,7 @@ async def get_balances(force: bool = False, provider: str | None = None):
 
     runpod_res, comfy_res = await asyncio.gather(_fetch_runpod(), _fetch_comfy(), return_exceptions=True)
     if isinstance(runpod_res, BaseException):
-        runpod_res = {"configured": bool(SETTINGS.runpod_api_key), "available": False, "balance_usd": None, "error": str(runpod_res)}
+        runpod_res = {"configured": bool(get_runpod_api_key()), "available": False, "balance_usd": None, "error": str(runpod_res)}
     if isinstance(comfy_res, BaseException):
         comfy_res = {"configured": bool(SETTINGS.comfy_cloud_api_key), "available": False, "credits": None, "portal_url": "https://platform.comfy.org", "error": str(comfy_res)}
 
@@ -720,7 +721,7 @@ async def describe_translator_image(body: dict[str, Any]):
             status_code=400,
             detail="RunPod endpoint or Pod URL is not configured (Settings → RunPod).",
         )
-    if not is_direct_url(endpoint_id) and not (SETTINGS.runpod_api_key or "").strip():
+    if not is_direct_url(endpoint_id) and not get_runpod_api_key():
         raise HTTPException(
             status_code=400,
             detail="RunPod API key is not configured (Settings → RunPod).",
@@ -1160,23 +1161,32 @@ async def runpod_pod_logs(endpoint_id: str = "", tail: int = 200):
 async def runpod_pod_logs_stream(endpoint_id: str = ""):
     import aiohttp
     from fastapi.responses import StreamingResponse
+    from forgehub_backend.runpod_auth import extract_runpod_pod_id, pod_auth_headers, resolve_pod_token
     target = (endpoint_id or SETTINGS.runpod_endpoint_id or "").strip().rstrip("/")
     if not target or not is_direct_url(target):
         raise HTTPException(status_code=400, detail="Pod URL is required for log streaming")
-    key = (SETTINGS.runpod_api_key or "").strip()
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    token = await resolve_pod_token(target)
 
     async def _gen():
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=None, sock_read=60),
-            headers=headers,
-        ) as sess:
-            async with sess.get(f"{target}/logs/stream") as resp:
-                if not resp.ok:
-                    yield f"event: error\ndata: {json.dumps({'error': f'HTTP {resp.status}'})}\n\n"
+        cur_token = token
+        for attempt in range(2):
+            headers = pod_auth_headers(cur_token)
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=None, sock_read=60),
+                headers=headers,
+            ) as sess:
+                async with sess.get(f"{target}/logs/stream") as resp:
+                    if resp.status == 401 and attempt == 0 and extract_runpod_pod_id(target):
+                        refreshed = await resolve_pod_token(target, force_refresh=True)
+                        if refreshed != cur_token:
+                            cur_token = refreshed
+                            continue
+                    if not resp.ok:
+                        yield f"event: error\ndata: {json.dumps({'error': f'HTTP {resp.status}'})}\n\n"
+                        return
+                    async for chunk in resp.content.iter_any():
+                        yield chunk
                     return
-                async for chunk in resp.content.iter_any():
-                    yield chunk
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
 
@@ -1659,7 +1669,7 @@ async def workflow_preflight(workflow_id: str, endpoint_id: str = ""):
     volume_id = ""
     volume_name = ""
     volume_profiles: list[str] = []
-    if ep and (SETTINGS.runpod_api_key or "").strip():
+    if ep and get_runpod_api_key():
         try:
             eps, _ = await list_endpoints_with_warnings(include_stopped=True)
             matched = next((e for e in eps if str(e.get("id") or "").rstrip("/") == ep), None)
@@ -2253,7 +2263,7 @@ async def provider_models(url: str):
     import aiohttp
     base = url.rstrip("/")
     headers = {}
-    key = (SETTINGS.runpod_api_key if "api.runpod.ai" in url else "") or SETTINGS.chat_llm_key
+    key = (get_runpod_api_key() if is_runpod_platform_url(url) else "") or SETTINGS.chat_llm_key
     if key:
         headers["Authorization"] = f"Bearer {key}"
     try:

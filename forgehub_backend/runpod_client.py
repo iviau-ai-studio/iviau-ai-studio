@@ -11,6 +11,17 @@ from typing import Any
 import aiohttp
 
 from forgehub_backend.config import SETTINGS, is_direct_url, runpod_base_url_for
+from forgehub_backend.runpod_auth import (
+    delete_pod_token,
+    extract_runpod_pod_id,
+    generate_pod_token,
+    get_runpod_api_key,
+    ingest_pods_env,
+    is_runpod_platform_url,
+    pod_auth_headers,
+    resolve_pod_token,
+    set_pod_token,
+)
 
 
 TERMINAL_STATES = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}
@@ -202,7 +213,7 @@ async def sync_volume_profile_tags(
 ) -> None:
     """Best-effort sync of iviai:profiles / iviai:<profile> tags onto a RunPod Network Volume via /v2/tags."""
     vid = (volume_id or "").strip()
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     cleaned = _expand_profile_names(profiles)
     if not vid or not key or not cleaned:
         return
@@ -332,6 +343,7 @@ async def _fetch_pods(session: aiohttp.ClientSession, include_stopped: bool = Fa
         else next((v for v in pods_data.values() if isinstance(v, list)), [])
         if isinstance(pods_data, dict) else []
     )
+    ingest_pods_env(pod_items)
     pods: list[dict[str, Any]] = []
     for pod in pod_items:
         if not isinstance(pod, dict):
@@ -372,7 +384,7 @@ async def list_endpoints_with_warnings(
     include_stopped: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """List serverless endpoints and Pods independently, returning (endpoints, warnings)."""
-    key = api_key or SETTINGS.runpod_api_key
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -489,7 +501,7 @@ async def get_serverless_platform_health(
     if is_direct_url(target):
         raise ValueError("Platform health is only supported for RunPod Serverless endpoints, not Pod URLs.")
 
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
@@ -592,7 +604,7 @@ async def update_serverless_config(
     if not payload:
         raise ValueError("At least one configuration field must be provided")
 
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
@@ -668,7 +680,7 @@ async def purge_serverless_queue(
     if is_direct_url(target):
         raise ValueError("Queue purge is only supported for RunPod Serverless endpoints, not Pod URLs.")
 
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
@@ -712,7 +724,7 @@ async def pod_lifecycle_action(
         raise ValueError("action must be one of: start, stop, restart")
     pod_id = _resolve_pod_id(pod_id_or_url)
 
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
@@ -767,7 +779,7 @@ async def update_pod_config(
     if not payload:
         raise ValueError("At least one Pod field (name or stop_at) must be provided")
 
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
@@ -805,6 +817,37 @@ async def list_endpoints(
     return endpoints
 
 
+async def _pod_http_request(
+    method: str,
+    target_url: str,
+    path: str,
+    *,
+    api_key: str | None = None,
+    timeout: aiohttp.ClientTimeout | None = None,
+    **kwargs,
+) -> tuple[int, str]:
+    """Send an authenticated HTTP request to a Pod URL using its dedicated per-Pod token.
+
+    Retries once on HTTP 401 by refreshing env.POD_API_KEY from api.runpod.io.
+    Never sends the RunPod account API key to the Pod.
+    """
+    base = target_url.strip().rstrip("/")
+    token = await resolve_pod_token(base, api_key=api_key)
+    req_timeout = timeout or aiohttp.ClientTimeout(total=15)
+    for attempt in range(2):
+        headers = pod_auth_headers(token)
+        async with aiohttp.ClientSession(timeout=req_timeout, headers=headers) as session:
+            async with session.request(method, f"{base}{path}", **kwargs) as resp:
+                body = await resp.text()
+                if resp.status == 401 and attempt == 0 and extract_runpod_pod_id(base):
+                    refreshed = await resolve_pod_token(base, api_key=api_key, force_refresh=True)
+                    if refreshed != token:
+                        token = refreshed
+                        continue
+                return resp.status, body
+    return 401, "Unauthorized"
+
+
 async def free_pod_vram(
     endpoint_id: str,
     *,
@@ -816,17 +859,17 @@ async def free_pod_vram(
     target = (endpoint_id or "").strip().rstrip("/")
     if not target or not is_direct_url(target):
         raise ValueError("free_pod_vram is only supported for Pod URLs.")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), headers=headers) as session:
-        async with session.post(
-            f"{target}/free",
-            json={"unload_models": unload_models, "free_memory": free_memory},
-        ) as resp:
-            body = await resp.text()
-            if not resp.ok:
-                raise RuntimeError(f"Pod /free HTTP {resp.status}: {body[:240]}")
-            return json.loads(body) if body else {"freed": True}
+    status, body = await _pod_http_request(
+        "POST",
+        target,
+        "/free",
+        api_key=api_key,
+        timeout=aiohttp.ClientTimeout(total=15),
+        json={"unload_models": unload_models, "free_memory": free_memory},
+    )
+    if not (200 <= status < 300):
+        raise RuntimeError(f"Pod /free HTTP {status}: {body[:240]}")
+    return json.loads(body) if body else {"freed": True}
 
 
 def _parse_log_line(raw: str) -> str:
@@ -904,25 +947,28 @@ async def get_pod_logs(
     target = (endpoint_id or "").strip().rstrip("/")
     if not target or not is_direct_url(target):
         raise ValueError("get_pod_logs is only supported for Pod URLs.")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
     primary_err: Exception | None = None
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), headers=headers) as session:
-            async with session.get(f"{target}/logs?tail={int(tail)}") as resp:
-                body = await resp.text()
-                if resp.ok:
-                    return json.loads(body) if body else {"lines": []}
-                primary_err = RuntimeError(f"Pod /logs HTTP {resp.status}: {body[:240]}")
+        status, body = await _pod_http_request(
+            "GET",
+            target,
+            f"/logs?tail={int(tail)}",
+            api_key=api_key,
+            timeout=aiohttp.ClientTimeout(total=10),
+        )
+        if 200 <= status < 300:
+            return json.loads(body) if body else {"lines": []}
+        primary_err = RuntimeError(f"Pod /logs HTTP {status}: {body[:240]}")
     except Exception as exc:
         primary_err = exc
 
     pod_id = _extract_pod_id(target)
-    if pod_id and key:
+    acct_key = get_runpod_api_key(api_key)
+    if pod_id and acct_key:
         try:
             v2_lines = await _fetch_v2_log_snapshot(
                 f"https://api.runpod.io/v2/pods/{pod_id}/logs",
-                key,
+                acct_key,
                 tail=tail,
             )
             return {"lines": v2_lines, "prep": None, "source": "runpod_v2"}
@@ -940,7 +986,7 @@ async def list_serverless_workers(
     target = (endpoint_id or "").strip().rstrip("/")
     if not target or is_direct_url(target):
         raise ValueError("list_serverless_workers requires a Serverless endpoint ID.")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -984,7 +1030,7 @@ async def get_serverless_worker_logs(
     wid = (worker_id or "").strip()
     if not ep or not wid:
         raise ValueError("endpoint_id and worker_id are required.")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     lines = await _fetch_v2_log_snapshot(
@@ -1004,7 +1050,7 @@ async def stream_serverless_worker_logs(
     """Yield parsed log lines from RunPod REST v2 Serverless worker logs SSE stream."""
     ep = (endpoint_id or "").strip().rstrip("/")
     wid = (worker_id or "").strip()
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not ep or not wid or not key:
         return
     url = f"https://api.runpod.io/v2/serverless/{ep}/workers/{wid}/logs"
@@ -1031,16 +1077,19 @@ async def trigger_pod_model_update(
     target = (endpoint_id or "").strip().rstrip("/")
     if not target or not is_direct_url(target):
         raise ValueError("trigger_pod_model_update is only supported for Pod URLs.")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), headers=headers) as session:
-        async with session.post(f"{target}/maintenance/update-models", json=options) as resp:
-            body = await resp.text()
-            if resp.status == 409:
-                raise ValueError(body[:240] or "Volume is read-only")
-            if not resp.ok:
-                raise RuntimeError(f"Pod maintenance HTTP {resp.status}: {body[:240]}")
-            return json.loads(body) if body else {"started": True}
+    status, body = await _pod_http_request(
+        "POST",
+        target,
+        "/maintenance/update-models",
+        api_key=api_key,
+        timeout=aiohttp.ClientTimeout(total=20),
+        json=options,
+    )
+    if status == 409:
+        raise ValueError(body[:240] or "Volume is read-only")
+    if not (200 <= status < 300):
+        raise RuntimeError(f"Pod maintenance HTTP {status}: {body[:240]}")
+    return json.loads(body) if body else {"started": True}
 
 
 async def get_pod_maintenance_status(
@@ -1051,18 +1100,20 @@ async def get_pod_maintenance_status(
     target = (endpoint_id or "").strip().rstrip("/")
     if not target or not is_direct_url(target):
         raise ValueError("get_pod_maintenance_status is only supported for Pod URLs.")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), headers=headers) as session:
-        async with session.get(f"{target}/maintenance/status") as resp:
-            body = await resp.text()
-            if not resp.ok:
-                raise RuntimeError(f"Pod maintenance status HTTP {resp.status}: {body[:240]}")
-            return json.loads(body) if body else {}
+    status, body = await _pod_http_request(
+        "GET",
+        target,
+        "/maintenance/status",
+        api_key=api_key,
+        timeout=aiohttp.ClientTimeout(total=10),
+    )
+    if not (200 <= status < 300):
+        raise RuntimeError(f"Pod maintenance status HTTP {status}: {body[:240]}")
+    return json.loads(body) if body else {}
 
 
 async def list_network_volumes(api_key: str | None = None) -> list[dict[str, Any]]:
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1082,7 +1133,7 @@ async def create_network_volume(
 ) -> dict[str, Any]:
     if int(size_gb) < 10 or int(size_gb) > 4096:
         raise ValueError("RunPod Network Volume size must be between 10 and 4096 GB")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     payload: dict[str, Any] = {
@@ -1123,7 +1174,7 @@ async def update_network_volume(
         payload["size"] = sz
     if not payload:
         raise ValueError("At least one of name or size_gb must be provided")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1147,7 +1198,7 @@ async def delete_network_volume(
     vid = (volume_id or "").strip()
     if not vid:
         raise ValueError("volume_id is required")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1162,7 +1213,7 @@ async def delete_network_volume(
 
 
 async def list_global_volumes(api_key: str | None = None) -> list[dict[str, Any]]:
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1195,7 +1246,7 @@ async def create_global_volume(name: str, api_key: str | None = None) -> dict[st
     cleaned = (name or "").strip()
     if not cleaned:
         raise ValueError("Global volume name is required")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     payload = {"name": cleaned}
@@ -1215,7 +1266,7 @@ async def update_global_volume(volume_id: str, name: str, api_key: str | None = 
     cleaned = (name or "").strip()
     if not vid or not cleaned:
         raise ValueError("volume_id and name are required")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     payload = {"name": cleaned}
@@ -1237,7 +1288,7 @@ async def delete_global_volume(volume_id: str, api_key: str | None = None) -> di
     vid = (volume_id or "").strip()
     if not vid:
         raise ValueError("volume_id is required")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1272,12 +1323,10 @@ def _inject_pod_runtime_env(
     api_key: str | None = None,
     include_pod_api_key: bool = False,
 ) -> dict[str, Any]:
-    """Inject download acceleration, POD_API_KEY (for iviai-server pods), and S3 offload env vars."""
+    """Inject download acceleration, a random per-Pod POD_API_KEY (never RUNPOD_API_KEY), and S3 offload env vars."""
     out = _inject_download_acceleration_env(env)
     if include_pod_api_key and not out.get("POD_API_KEY"):
-        pod_key = (api_key or getattr(SETTINGS, "runpod_api_key", "") or "").strip()
-        if pod_key:
-            out["POD_API_KEY"] = pod_key
+        out["POD_API_KEY"] = generate_pod_token()
 
     s3_mode = (getattr(SETTINGS, "runpod_s3_mode", "off") or "off").strip().lower()
     if s3_mode != "off":
@@ -1426,7 +1475,7 @@ def _normalize_serverless_create_spec(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 async def create_pod(spec: dict[str, Any], api_key: str | None = None) -> dict[str, Any]:
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     payload = _normalize_pod_create_spec(spec, api_key=key)
@@ -1442,12 +1491,17 @@ async def create_pod(spec: dict[str, Any], api_key: str | None = None) -> dict[s
             body = await resp.text()
             if not resp.ok:
                 raise RuntimeError(f"Create pod HTTP {resp.status}: {body[:240]}")
-            return json.loads(body) if body else {}
+            created = json.loads(body) if body else {}
+    pod_id = str(created.get("id") or "").strip() if isinstance(created, dict) else ""
+    pod_key = str((payload.get("env") or {}).get("POD_API_KEY") or "").strip()
+    if pod_id and pod_key:
+        set_pod_token(pod_id, pod_key)
+    return created
 
 
 async def terminate_pod(pod_id_or_url: str, api_key: str | None = None) -> dict[str, Any]:
     pod_id = _resolve_pod_id(pod_id_or_url)
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1461,12 +1515,13 @@ async def terminate_pod(pod_id_or_url: str, api_key: str | None = None) -> dict[
             body = await resp.text()
             if not resp.ok:
                 raise RuntimeError(f"Terminate pod HTTP {resp.status}: {body[:240]}")
+            delete_pod_token(pod_id)
             return json.loads(body) if body else {"podId": pod_id, "action": "terminate"}
 
 
 async def list_runpod_registries(api_key: str | None = None) -> list[dict[str, Any]]:
     """List RunPod container registry credentials (GET /v2/registries)."""
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1541,7 +1596,7 @@ async def get_billing_history(
     api_key: str | None = None,
 ) -> dict[str, Any]:
     """Fetch aggregated RunPod billing history (GET /v2/billing) defaulting to the last 30 days."""
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
@@ -1618,7 +1673,7 @@ async def get_billing_history(
 
 
 async def create_serverless_endpoint(spec: dict[str, Any], api_key: str | None = None) -> dict[str, Any]:
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     payload = _normalize_serverless_create_spec(spec)
@@ -1644,7 +1699,7 @@ async def rename_serverless_endpoint(
         raise ValueError("Serverless endpoint ID is required")
     if not cleaned:
         raise ValueError("New name is required")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1668,7 +1723,7 @@ async def delete_serverless_endpoint(
     target = (endpoint_id or "").strip().rstrip("/")
     if not target or is_direct_url(target):
         raise ValueError("Serverless endpoint ID is required")
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
     async with aiohttp.ClientSession(
@@ -1749,7 +1804,7 @@ async def list_runpod_cpu_templates(
     if not force and cached and (now - cached[0]) < _CPU_TEMPLATES_TTL:
         return cached[1]
 
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         return list(_FALLBACK_CPU_TEMPLATES)
 
@@ -2088,7 +2143,7 @@ async def list_runpod_hardware(
     if not force and cached and (now - cached[0]) < _HARDWARE_TTL:
         return cached[1]
 
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
@@ -2159,7 +2214,7 @@ async def list_runpod_datacenters(
     if not force and cached and (now - cached[0]) < _DATACENTERS_TTL:
         return cached[1]
 
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
@@ -2601,7 +2656,7 @@ async def _monitor_populate_task(
     deadline = time.monotonic() + 6 * 3600
     use_update_script = bool(maintenance_opts)
     triggered_update = False
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     try:
         while time.monotonic() < deadline:
             await asyncio.sleep(5)
@@ -2957,7 +3012,7 @@ def register_ephemeral_pod_monitor(
 async def resume_populate_monitors(api_key: str | None = None) -> int:
     """Resume active populate monitors after a backend restart, or reconcile Pods that exited offline."""
     _load_populate_tasks()
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         return 0
     resumed = 0
@@ -3048,8 +3103,10 @@ class RunPodClient:
         endpoint_id: str | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
+        pod_token: str | None = None,
     ):
-        self.api_key = (api_key or SETTINGS.runpod_api_key or "").strip()
+        self.api_key = get_runpod_api_key(api_key)
+        self._explicit_pod_token = (pod_token or "").strip() if pod_token is not None else None
         if base_url:
             self.base_url = base_url.rstrip("/")
         else:
@@ -3061,7 +3118,6 @@ class RunPodClient:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=120),
-                headers={"Authorization": f"Bearer {self.api_key}"},
             )
         return self._session
 
@@ -3070,16 +3126,49 @@ class RunPodClient:
             await self._session.close()
             self._session = None
 
+    async def _auth_headers(self, *, force_refresh: bool = False) -> dict[str, str]:
+        if self._is_serverless():
+            return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        if self._explicit_pod_token is not None:
+            return pod_auth_headers(self._explicit_pod_token)
+        token = await resolve_pod_token(
+            self.base_url,
+            api_key=self.api_key,
+            force_refresh=force_refresh,
+        )
+        return pod_auth_headers(token)
+
     async def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
         session = await self._session_or_new()
-        async with session.request(method, f"{self.base_url}{path}", **kwargs) as response:
-            body = await response.text()
-            if not response.ok:
-                raise RuntimeError(f"RunPod {response.status}: {body[:500]}")
-            try:
-                return json.loads(body)
-            except json.JSONDecodeError:
-                raise RuntimeError(f"RunPod returned non-JSON response: {body[:500]}")
+        extra_headers = kwargs.pop("headers", None) or {}
+        auth_headers = await self._auth_headers()
+        for attempt in range(2):
+            merged_headers = {**auth_headers, **extra_headers}
+            async with session.request(
+                method,
+                f"{self.base_url}{path}",
+                headers=merged_headers,
+                **kwargs,
+            ) as response:
+                body = await response.text()
+                if (
+                    response.status == 401
+                    and attempt == 0
+                    and not self._is_serverless()
+                    and self._explicit_pod_token is None
+                    and extract_runpod_pod_id(self.base_url)
+                ):
+                    refreshed = await self._auth_headers(force_refresh=True)
+                    if refreshed != auth_headers:
+                        auth_headers = refreshed
+                        continue
+                if not response.ok:
+                    raise RuntimeError(f"RunPod {response.status}: {body[:500]}")
+                try:
+                    return json.loads(body)
+                except json.JSONDecodeError:
+                    raise RuntimeError(f"RunPod returned non-JSON response: {body[:500]}")
+        raise RuntimeError("RunPod 401: Unauthorized")
 
     async def run(self, job_input: dict[str, Any]) -> str:
         """Queue a job; returns the RunPod job id."""
@@ -3105,7 +3194,7 @@ class RunPodClient:
         return await self._request("POST", f"/cancel/{job_id}")
 
     def _is_serverless(self) -> bool:
-        return self.base_url.startswith("https://api.runpod.ai/")
+        return is_runpod_platform_url(self.base_url)
 
     async def health(self) -> dict[str, Any]:
         """Query worker health (GET /health on Pod, POST /runsync action=health on Serverless)."""
@@ -3155,7 +3244,7 @@ class RunPodClient:
 
 async def get_account_balance(api_key: str | None = None) -> dict[str, Any]:
     """Fetch RunPod account balance via REST v2 (/v2/billing/balance) with GraphQL fallback."""
-    key = (api_key or SETTINGS.runpod_api_key or "").strip()
+    key = get_runpod_api_key(api_key)
     if not key:
         raise RuntimeError("RunPod API key not set")
 
